@@ -7,7 +7,7 @@ channel), so people can listen without leaving Discord. It:
 - joins with `/radio join`, which only people with **Manage Channels** can use
 - opens the Stage if nobody has, and steps up to speaker
 - reopens the stream if it drops, and rejoins after a network drop or a Discord restart
-- shows the song on air in each Stage's topic and as its "Listening to" status
+- shows the song on air as its "Listening to" status
 
 ## 1. Make the bot in Discord
 
@@ -45,15 +45,18 @@ Channels it joins are saved in `data/channels.json` and rejoined after a restart
 
 ## 3. Run it on your PC (to try it)
 
-Needs Node 22.12 or newer.
+Needs Python 3.12 or newer.
 
 ```
-npm install
 copy .env.example .env      (then fill in .env)
-npm start
+cd python
+python -m venv .venv
+.venv\Scripts\activate
+pip install -r requirements.txt
+python main.py
 ```
 
-`npm install` downloads its own ffmpeg, so nothing else needs installing.
+`pip install` brings its own ffmpeg (imageio-ffmpeg), so nothing else needs installing.
 Press Ctrl+C to stop; the bot leaves the Stage.
 Only one copy runs at a time. A second start says the bot is already running.
 
@@ -150,5 +153,6 @@ AzuraCast server, use one of these:
 ## Tests
 
 ```
-npm test
+cd python
+python -m unittest
 ```
