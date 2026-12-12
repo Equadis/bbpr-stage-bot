@@ -13,6 +13,11 @@ steps down to the audience first so it goes through that same path.
 Speaking on a Stage needs the bot to be a Stage moderator. Without that it
 asks to speak, and a moderator has to accept it by hand.
 
+discord.py also reconnects by itself now and then (a voice server crash, a
+move by Discord). On a Stage that can leave a speaker unheard in the same
+way, while everything looks fine; VoiceSessionWatch notices the reconnect
+and the bot steps down and back up, as when it joins.
+
 If the channel is deleted or the bot loses access to it, retrying forever
 helps nobody: on_gone is called and the fleet forgets the channel."""
 
@@ -27,6 +32,7 @@ import discord
 
 from .connection_health import ConnectionHealth
 from .radio_stream import RadioListener, RadioStream
+from .voice_session_watch import VoiceSessionWatch
 
 log = logging.getLogger('stagebot')
 
@@ -59,6 +65,7 @@ class StagePresence:
         self.refused_at = 0.0
         self.refusal_logged = False   # said once; repeating it every check buries the log
         self.health = ConnectionHealth()
+        self.session_watch = VoiceSessionWatch()
 
     @property
     def is_stage(self) -> bool:
@@ -94,6 +101,7 @@ class StagePresence:
             await existing.disconnect(force=True)
         self.voice = await self.channel.connect(
             timeout=30, reconnect=True, self_deaf=not self.is_stage, self_mute=False)
+        self.session_watch.reset()
         if self.leaving:
             await self.disconnect()
             return
@@ -157,6 +165,7 @@ class StagePresence:
                     continue
                 if not connected:
                     continue          # discord.py is reconnecting; give it time
+                await self.check_session()
                 if self.is_stage and self.ready:
                     await self.speak()    # still in the audience? try again
                 self.play()
@@ -170,6 +179,31 @@ class StagePresence:
                 return
             except Exception as err:
                 log.warning(f'[stage] {self.label}: {err!r}')
+
+    def voice_session(self):
+        """The voice websocket discord.py is using now, and its endpoint.
+        A new websocket means discord.py reconnected."""
+        state = getattr(self.voice, '_connection', None)
+        ws = getattr(state, 'ws', None)
+        return (None if ws is discord.utils.MISSING else ws), getattr(state, 'endpoint', None)
+
+    async def check_session(self) -> None:
+        """Log a reconnect, and on a Stage step down and up again after one,
+        so the audience hears the bot on the new connection."""
+        change = self.session_watch.seen(*self.voice_session())
+        if not change:
+            return
+        log.info(f'[voice] {self.label}: {change.describe()}')
+        if self.is_stage and self.ready and change.resync:
+            log.warning(f'[stage] {self.label}: reconnected while a speaker; stepping down and up again '
+                        'so the audience hears it')
+            async with self.joining:
+                await self.resync()
+
+    async def resync(self) -> None:
+        await asyncio.sleep(SETTLE_S)
+        await self.step_down_if_speaker()
+        await self.speak()
 
     def report(self) -> None:
         state = self.voice._connection
@@ -204,7 +238,7 @@ class StagePresence:
             return
         try:
             await self.channel.guild.me.edit(suppress=True)
-            log.info(f'[stage] arrived as a speaker in {self.label}; stepping down first')
+            log.info(f'[stage] already a speaker in {self.label}; stepping down first')
             await asyncio.sleep(SETTLE_S)
         except discord.HTTPException as err:
             log.warning(f'[stage] could not step down in {self.label}: {err}')
@@ -224,6 +258,7 @@ class StagePresence:
             await me.edit(suppress=False)
             self.refused_at = 0.0
             self.refusal_logged = False
+            self.session_watch.expect_move()
             log.info(f'[stage] speaking in {self.label}')
             return True
         except discord.HTTPException as err:
