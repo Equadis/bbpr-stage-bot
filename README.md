@@ -91,6 +91,8 @@ docker compose cp stage-bot:/data/logs/stagebot.log .                   (a copy 
 | `[player] stream ended; reopening` / `[ffmpeg] …` | The stream dropped, or ffmpeg failed |
 | `[stage] could not become a speaker in …` | That Stage only: the bot is in the audience. Make it a Stage moderator |
 | `[stage] lost …` / `not connected …; rejoining` | That server's voice connection dropped |
+| `[voice] … reconnected (…)` | Discord reconnected that server's voice connection. On a Stage the bot then steps down and up again by itself (`stepping down and up again`), because a reconnect can leave a speaker unheard. If that Stage is still quiet afterwards, use `/radio join` |
+| `[voice] … the move after stepping up (…)` | Not a fault: Discord moves a new speaker to another voice server |
 | `[player] reopening the stream, as it does every 2 h` | Not a fault: the scheduled reopen from `STREAM_REFRESH_HOURS` |
 
 With `VOICE_DEBUG=yes` the bot also logs, every 15 s per channel, how many audio packets it sent and how many
