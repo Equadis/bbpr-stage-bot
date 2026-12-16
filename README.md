@@ -167,3 +167,5 @@ python -m unittest
 ## Regression tests
 
 Run `cd python && python -m unittest discover -v` after installing requirements. Live Discord Stage and voice checks are still required before switching the production bot.
+
+The bot automatically removes its own Stage speaker system announcement. If Discord rejects deletion, grant **Manage Messages** in the Stage channel chat. No ordinary messages or announcements about other speakers are removed.

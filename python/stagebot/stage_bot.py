@@ -31,6 +31,7 @@ class StageBot(discord.Client):
         intents = discord.Intents.none()
         intents.guilds = True
         intents.voice_states = True
+        intents.guild_messages = True  # speaker system messages; no message-content intent needed
         super().__init__(intents=intents)
         self.config = config
         self.stream = RadioStream(config.stream_url, ffmpeg or FfmpegLocator.find(), config.bitrate,
@@ -96,6 +97,23 @@ class StageBot(discord.Client):
                                     after: discord.VoiceState) -> None:
         if self.user and member.id == self.user.id:
             await self.fleet.on_own_voice_state(member.guild.id, after)
+
+    async def on_message(self, message: discord.Message) -> None:
+        """Remove only the bot's own Stage promotion system message."""
+        if (not self.user or message.author.id != self.user.id
+                or message.type != discord.MessageType.stage_speaker
+                or not message.guild or not self.allowed.allows(message.guild.id)
+                or not isinstance(message.channel, discord.StageChannel)):
+            return
+        try:
+            await message.delete()
+            log.info('[stage] removed own speaker announcement in %s', message.channel.id)
+        except discord.NotFound:
+            pass  # already deleted
+        except discord.Forbidden:
+            log.warning('[stage] cannot delete own speaker announcement; check stage chat Manage Messages permission')
+        except discord.HTTPException as err:
+            log.warning('[stage] could not delete speaker announcement: %s', err)
 
     async def on_guild_remove(self, guild: discord.Guild) -> None:
         await self.fleet.leave(guild.id)

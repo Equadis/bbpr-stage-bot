@@ -98,6 +98,7 @@ class RadioStream:
         self.stall = stall or StreamStall()
         self.refresh = refresh or StreamRefresh()
         self.refreshing = False            # this ffmpeg was ended on schedule, not by a fault
+        self.total_packets = 0
         self.check_s = 1.0                 # how often the watcher looks
         self.backoff = backoff or Backoff()
         self.listeners: Set[RadioListener] = set()
@@ -168,6 +169,9 @@ class RadioStream:
                 if packet.startswith(HEADERS):
                     continue
                 self.stall.fed()
+                self.total_packets += 1
+                if self.total_packets == 1:
+                    log.info('[player] first audio packet received from station')
                 self.broadcast(packet)
         except Exception as err:
             log.warning(f'[player] {err}')

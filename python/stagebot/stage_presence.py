@@ -66,6 +66,7 @@ class StagePresence:
         self.rejoin_delay = REJOIN_S
         self.dave_unready_since: Optional[float] = None
         self.dave_rejoined_at = float('-inf')
+        self.last_playback_blocker: Optional[str] = None
 
     @property
     def is_stage(self) -> bool:
@@ -140,19 +141,39 @@ class StagePresence:
         self.rejoin_delay = REJOIN_S
         self.play()
 
-    def can_play(self) -> bool:
-        if self.leaving or not self.voice or not self.voice.is_connected():
-            return False
+    def playback_blocker(self) -> Optional[str]:
+        """Explain why Discord cannot currently accept audio from this player."""
+        if self.leaving:
+            return 'leaving'
+        if not self.voice or not self.voice.is_connected():
+            return 'voice transport not connected'
         voice_state = self.my_voice()
         if not voice_state:
-            return False
-        # Respect server mute and Stage moderation; never claim audio is flowing
-        # when Discord says the bot is suppressed or muted.
-        if getattr(voice_state, 'mute', False) or getattr(voice_state, 'self_mute', False):
-            return False
+            # A voice state can arrive after the initial handshake. Wait for it
+            # rather than resetting a connection that is still settling.
+            return 'waiting for own voice-state update'
+        if getattr(voice_state, 'mute', False):
+            return 'server muted'
+        if getattr(voice_state, 'self_mute', False):
+            return 'self muted'
         if self.is_stage and voice_state.suppress:
-            return False
-        return self.encryption_ready()
+            return 'Stage audience (suppressed)'
+        if not self.encryption_ready():
+            return 'waiting for DAVE encryption'
+        return None
+
+    def can_play(self) -> bool:
+        return self.playback_blocker() is None
+
+    def log_playback_state(self) -> bool:
+        reason = self.playback_blocker()
+        if reason != self.last_playback_blocker:
+            if reason:
+                log.warning('[player] %s: audio waiting: %s', self.label, reason)
+            elif self.last_playback_blocker:
+                log.info('[player] %s: audio unblocked', self.label)
+            self.last_playback_blocker = reason
+        return reason is None
 
     def encryption_ready(self) -> bool:
         state = getattr(self.voice, '_connection', None)
@@ -182,7 +203,7 @@ class StagePresence:
             self.listener = None
 
     def play(self) -> None:
-        if not self.can_play():
+        if not self.log_playback_state():
             return
         if self.voice.is_playing():
             if self.listener and time.monotonic() - self.listener.last_read < PLAYER_STALL_S:
@@ -204,6 +225,7 @@ class StagePresence:
             listener.cleanup()
             raise
         self.listener = listener
+        log.info('[player] %s: started Opus playback', self.label)
 
     async def start(self) -> None:
         """Try once at startup, then let the single cancellable watchdog retry."""
@@ -270,7 +292,7 @@ class StagePresence:
                             self.stop_player()
                             if await self.speak():
                                 await asyncio.sleep(SETTLE_S)
-                    if self.can_play():
+                    if self.log_playback_state():
                         self.play()
                     else:
                         self.stop_player()
@@ -323,7 +345,8 @@ class StagePresence:
         listener = self.listener
         log.info(
             f'[voice] {self.label}: playing {self.voice.is_playing()}, '
-            f'{listener.packets if listener else 0} packets sent, {listener.silent if listener else 0} silent, '
+            f'{listener.packets if listener else 0} source audio packets, {listener.silent if listener else 0} empty-queue frames, '
+            f"blocker {self.playback_blocker() or 'none'}, "
             f'endpoint {state.endpoint}, DAVE v{state.dave_protocol_version}, ready {bool(dave and dave.ready)}'
         )
 
