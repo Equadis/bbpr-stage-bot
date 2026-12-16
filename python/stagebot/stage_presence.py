@@ -3,20 +3,11 @@ nobody has, step up from the audience to speaker, start playing, and get back
 there after a network drop, a Discord restart or being moved to the audience.
 A plain voice channel works too; there the bot just joins and plays.
 
-Becoming a speaker makes Discord move the bot to another voice server. If
-that happens while the voice connection is still being set up, the bot can
-end up sending audio that never reaches the audience. So the bot always lets
-the connection settle first, then steps up, then lets the move finish before
-it plays. If it arrives already marked as a speaker (after a restart), it
-steps down to the audience first so it goes through that same path.
-
-Speaking on a Stage needs the bot to be a Stage moderator. Without that it
-asks to speak, and a moderator has to accept it by hand.
-
-discord.py also reconnects by itself now and then (a voice server crash, a
-move by Discord). On a Stage that can leave a speaker unheard in the same
-way, while everything looks fine; VoiceSessionWatch notices the reconnect
-and the bot steps down and back up, as when it joins.
+Stage promotion can migrate the voice server. A single watchdog owns recovery:
+it allows the transport to reconnect, restarts the audio player on a new
+session, and only attempts a bounded speaker resync after an unexpected
+migration. A stalled player does not force a full voice reconnection. A
+moderator must allow the bot to speak; server mutes are respected.
 
 If the channel is deleted or the bot loses access to it, retrying forever
 helps nobody: on_gone is called and the fleet forgets the channel."""
@@ -37,6 +28,10 @@ from .voice_session_watch import VoiceSessionWatch
 log = logging.getLogger('stagebot')
 
 REJOIN_S = 15
+REJOIN_MAX_S = 120
+PLAYER_STALL_S = 35
+DAVE_STALL_S = 60
+DAVE_REJOIN_COOLDOWN_S = 120
 CHECK_S = 15
 SPEAK_RETRY_S = 30
 SETTLE_S = 3        # let a fresh connection, or a speaker move, finish
@@ -58,14 +53,19 @@ class StagePresence:
         self.channel: Optional[discord.abc.GuildChannel] = None
         self.voice: Optional[discord.VoiceClient] = None
         self.listener: Optional[RadioListener] = None
+        self.retiring_player = None  # discord.py AudioPlayer thread, if stopping
         self.watchdog: Optional[asyncio.Task] = None
         self.joining = asyncio.Lock()
         self.ready = False            # connected, settled and (on a Stage) stepped up
         self.leaving = False
-        self.refused_at = 0.0
+        self.refused_at = float('-inf')
         self.refusal_logged = False   # said once; repeating it every check buries the log
         self.health = ConnectionHealth()
         self.session_watch = VoiceSessionWatch()
+        self.next_join_at = 0.0
+        self.rejoin_delay = REJOIN_S
+        self.dave_unready_since: Optional[float] = None
+        self.dave_rejoined_at = float('-inf')
 
     @property
     def is_stage(self) -> bool:
@@ -87,21 +87,37 @@ class StagePresence:
         return channel
 
     async def join(self) -> None:
-        async with self.joining:      # a rejoin and /radio join never run at once
-            await self.connect_and_play()
-        if not self.watchdog and not self.leaving:
+        async with self.joining:
+            if self.leaving:
+                raise RuntimeError('This channel is no longer requested')
+            if not self.ready or not self.voice:
+                await self.connect_and_play()
+            else:
+                self.play()
+            # If discord.py is reconnecting, keep the current watchdog/session.
+            # Do not force a fresh connection just because /play was repeated.
+        if self.leaving:
+            raise RuntimeError('This channel is no longer requested')
+        self.ensure_watchdog()
+
+    def ensure_watchdog(self) -> None:
+        if not self.leaving and (not self.watchdog or self.watchdog.done()):
             self.watchdog = asyncio.create_task(self.keep_alive())
 
     async def connect_and_play(self) -> None:
-        self.leaving = False
+        if self.leaving:
+            return
         self.ready = False
         self.channel = await self.fetch_channel()
         existing = self.channel.guild.voice_client
-        if existing:                  # start clean: a half-dead connection only gets in the way
+        if existing:
             await existing.disconnect(force=True)
         self.voice = await self.channel.connect(
             timeout=30, reconnect=True, self_deaf=not self.is_stage, self_mute=False)
+        self.retiring_player = None
         self.session_watch.reset()
+        self.health.misses = 0
+        self.dave_unready_since = None
         if self.leaving:
             await self.disconnect()
             return
@@ -109,76 +125,168 @@ class StagePresence:
         if self.is_stage:
             await asyncio.sleep(SETTLE_S)
             await self.open_stage()
+            # The upstream bot needs one deliberate speaker migration when
+            # Discord remembers its speaker state across a fresh connection.
+            self.session_watch.expect_move()
             await self.step_down_if_speaker()
             if await self.speak():
-                await asyncio.sleep(SETTLE_S)   # let Discord's move to a speaker server finish
+                await asyncio.sleep(SETTLE_S)
         if self.leaving:
+            await self.disconnect()
             return
-        self.play()
+        self.session_watch.seen(*self.voice_session())
         self.ready = True
+        self.next_join_at = 0.0
+        self.rejoin_delay = REJOIN_S
+        self.play()
+
+    def can_play(self) -> bool:
+        if self.leaving or not self.voice or not self.voice.is_connected():
+            return False
+        voice_state = self.my_voice()
+        if not voice_state:
+            return False
+        # Respect server mute and Stage moderation; never claim audio is flowing
+        # when Discord says the bot is suppressed or muted.
+        if getattr(voice_state, 'mute', False) or getattr(voice_state, 'self_mute', False):
+            return False
+        if self.is_stage and voice_state.suppress:
+            return False
+        return self.encryption_ready()
+
+    def encryption_ready(self) -> bool:
+        state = getattr(self.voice, '_connection', None)
+        dave = getattr(state, 'dave_session', None)
+        return not getattr(state, 'dave_protocol_version', 0) or bool(dave and dave.ready)
+
+    def encryption_stalled(self) -> bool:
+        """A connected but unusable DAVE session needs bounded recovery."""
+        if self.encryption_ready():
+            self.dave_unready_since = None
+            return False
+        now = time.monotonic()
+        if self.dave_unready_since is None:
+            self.dave_unready_since = now
+        return (now - self.dave_unready_since >= DAVE_STALL_S
+                and now - self.dave_rejoined_at >= DAVE_REJOIN_COOLDOWN_S)
+
+    def stop_player(self) -> None:
+        if self.voice:
+            player = getattr(self.voice, '_player', None)
+            if player or self.voice.is_playing() or self.voice.is_paused():
+                self.voice.stop()
+                if player:
+                    self.retiring_player = player
+        if self.listener:
+            self.listener.cleanup()
+            self.listener = None
 
     def play(self) -> None:
-        if not self.voice or not self.voice.is_connected() or self.voice.is_playing():
+        if not self.can_play():
             return
-        self.listener = self.stream.listen()
-        self.voice.play(self.listener, after=lambda err: err and log.warning(f'[player] {self.label}: {err}'))
+        if self.voice.is_playing():
+            if self.listener and time.monotonic() - self.listener.last_read < PLAYER_STALL_S:
+                return
+            log.warning(f'[player] {self.label}: player stalled; restarting audio only')
+            self.stop_player()
+        elif self.voice.is_paused() or self.listener:
+            self.stop_player()
+        # discord.py.stop() signals the audio thread but does not join it.
+        # Never start two players writing sequence/timestamp/encryption state
+        # to one transport. The next watchdog tick starts it when safe.
+        if self.retiring_player and self.retiring_player.is_alive():
+            return
+        self.retiring_player = None
+        listener = self.stream.listen()
+        try:
+            self.voice.play(listener, after=lambda err: err and log.warning(f'[player] {self.label}: {err}'))
+        except BaseException:
+            listener.cleanup()
+            raise
+        self.listener = listener
 
     async def start(self) -> None:
-        """Join, and keep trying if it fails for a reason that may pass."""
-        try:
-            await self.join()
-        except asyncio.CancelledError:
-            raise
-        except Exception as err:
-            await self.failed(err)
+        """Try once at startup, then let the single cancellable watchdog retry."""
+        async with self.joining:
+            if self.leaving:
+                return
+            try:
+                if not self.ready or not self.voice:
+                    await self.connect_and_play()
+            except asyncio.CancelledError:
+                raise
+            except Exception as err:
+                if not self.leaving:
+                    await self.failed(err)
+        self.ensure_watchdog()
 
     async def failed(self, err: Exception) -> None:
         if isinstance(err, ChannelGone):
             log.warning(f'[stage] giving up on {self.label}: {err}')
-            await self.leave()
+            self.leaving = True
+            await self.disconnect()
             self.on_gone(self)
             return
         log.warning(f'[stage] {self.label}: {err!r}')
         await self.disconnect()
-        if not self.leaving:
-            log.warning(f'[stage] lost {self.label}; rejoining in {REJOIN_S} s')
-            await asyncio.sleep(REJOIN_S)
-            if not self.leaving:
-                await self.start()
+        self.next_join_at = time.monotonic() + self.rejoin_delay
+        log.warning(f'[stage] lost {self.label}; retrying in {self.rejoin_delay} s')
+        self.rejoin_delay = min(self.rejoin_delay * 2, REJOIN_MAX_S)
 
     async def keep_alive(self) -> None:
-        """Every so often: still connected, still playing? Fix whichever isn't."""
+        """Serialize recovery, and wait for discord.py's own reconnect."""
         while not self.leaving:
             await asyncio.sleep(CHECK_S)
             if self.leaving:
                 break
             if self.joining.locked():
-                continue              # a join is under way
-            try:
-                connected = bool(self.voice and self.voice.is_connected())
-                given_up = self.voice is None or self.channel.guild.voice_client is None
-                if self.health.needs_rejoin(connected, given_up):
-                    log.warning(f'[stage] not connected to {self.label}; rejoining')
-                    async with self.joining:
+                continue
+            async with self.joining:
+                if self.leaving:
+                    break
+                try:
+                    connected = bool(self.voice and self.voice.is_connected())
+                    guild_voice = self.channel.guild.voice_client if self.channel else None
+                    given_up = self.voice is None or guild_voice is None
+                    if self.health.needs_rejoin(connected, given_up):
+                        if time.monotonic() < self.next_join_at:
+                            continue
+                        log.warning(f'[stage] not connected to {self.label}; rejoining')
                         await self.disconnect()
                         await self.connect_and_play()
-                    continue
-                if not connected:
-                    continue          # discord.py is reconnecting; give it time
-                await self.check_session()
-                if self.is_stage and self.ready:
-                    await self.speak()    # still in the audience? try again
-                self.play()
-                if self.voice_debug:
-                    self.report()
-            except asyncio.CancelledError:
-                raise
-            except ChannelGone as err:    # deleted, or access lost: stop for good
-                self.watchdog = None
-                await self.failed(err)
-                return
-            except Exception as err:
-                log.warning(f'[stage] {self.label}: {err!r}')
+                        continue
+                    if not connected:
+                        continue
+                    if self.encryption_stalled():
+                        self.dave_rejoined_at = time.monotonic()
+                        log.warning(f'[voice] {self.label}: DAVE stayed unready; rebuilding voice connection')
+                        await self.disconnect()
+                        await self.connect_and_play()
+                        continue
+                    await self.check_session()
+                    if self.is_stage and self.ready:
+                        voice_state = self.my_voice()
+                        if voice_state and voice_state.suppress:
+                            self.stop_player()
+                            if await self.speak():
+                                await asyncio.sleep(SETTLE_S)
+                    if self.can_play():
+                        self.play()
+                    else:
+                        self.stop_player()
+                    if self.voice_debug:
+                        self.report()
+                except asyncio.CancelledError:
+                    raise
+                except ChannelGone as err:
+                    await self.failed(err)
+                    return
+                except Exception as err:
+                    log.warning(f'[stage] {self.label}: {err!r}')
+                    # Audio/Stage permission errors must not cause a full voice
+                    # reconnect. Only back off if the connection itself failed.
+                    if not self.voice or not self.voice.is_connected():
+                        await self.failed(err)
 
     def voice_session(self):
         """The voice websocket discord.py is using now, and its endpoint.
@@ -194,16 +302,20 @@ class StagePresence:
         if not change:
             return
         log.info(f'[voice] {self.label}: {change.describe()}')
-        if self.is_stage and self.ready and change.resync:
-            log.warning(f'[stage] {self.label}: reconnected while a speaker; stepping down and up again '
-                        'so the audience hears it')
-            async with self.joining:
-                await self.resync()
+        self.stop_player()
+        if self.ready and change.resync and self.is_stage:
+            # A real unexpected migration may leave a silent speaker. Resync
+            # at most once per cooldown; expected speaker moves never recurse.
+            log.warning(f'[stage] {self.label}: unexpected reconnect; resyncing speaker')
+            await self.resync()
+        # The watchdog starts a fresh player when the transport is ready.
 
     async def resync(self) -> None:
         await asyncio.sleep(SETTLE_S)
+        self.session_watch.expect_move()
         await self.step_down_if_speaker()
-        await self.speak()
+        if await self.speak():
+            await asyncio.sleep(SETTLE_S)
 
     def report(self) -> None:
         state = self.voice._connection
@@ -256,7 +368,7 @@ class StagePresence:
         me = self.channel.guild.me
         try:
             await me.edit(suppress=False)
-            self.refused_at = 0.0
+            self.refused_at = now
             self.refusal_logged = False
             self.session_watch.expect_move()
             log.info(f'[stage] speaking in {self.label}')
@@ -275,22 +387,23 @@ class StagePresence:
             return False
 
     async def on_own_voice_state(self, after: discord.VoiceState) -> None:
-        """Moved back to the audience by someone: step up again, once settled.
-        Ignored while joining, which does its own stepping up."""
-        if not self.ready or not self.is_stage or self.joining.locked():
-            return
-        if after.channel and after.channel.id == self.channel_id and after.suppress:
-            await asyncio.sleep(SETTLE_S)
-            await self.speak()
+        """Let Discord cache the new state; recover from the watchdog."""
+        # Discord updates its cached voice state before this event. The single
+        # watchdog handles suppression, so event bursts cannot race it or
+        # create competing speaker edits.
+        return
 
     async def disconnect(self) -> None:
         self.ready = False
-        voice, self.voice = self.voice, None
+        self.stop_player()
+        voice = self.voice
         if voice:
             try:
                 await voice.disconnect(force=True)
             except Exception:
-                pass
+                log.exception(f'[stage] {self.label}: disconnect failed')
+            self.voice = None
+            self.retiring_player = None
 
     async def leave(self) -> None:
         self.leaving = True
@@ -301,4 +414,5 @@ class StagePresence:
                 await task
             except (asyncio.CancelledError, Exception):
                 pass
-        await self.disconnect()
+        async with self.joining:
+            await self.disconnect()

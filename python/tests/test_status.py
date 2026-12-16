@@ -33,8 +33,8 @@ def channel(name, guild, states):
 
 
 def presence(channel_id, ready=True, connected=True):
-    voice = SimpleNamespace(is_connected=lambda: connected)
-    return SimpleNamespace(channel_id=channel_id, channel=None, ready=ready, voice=voice)
+    voice = SimpleNamespace(is_connected=lambda: connected, is_playing=lambda: connected)
+    return SimpleNamespace(channel_id=channel_id, channel=None, ready=ready, voice=voice, can_play=lambda: connected)
 
 
 class StageAudienceTest(unittest.TestCase):

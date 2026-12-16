@@ -13,6 +13,7 @@ import collections
 import logging
 import subprocess
 import threading
+import time
 from typing import Deque, List, Optional, Set
 
 import discord
@@ -39,6 +40,7 @@ class RadioListener(discord.AudioSource):
         self.queue: Deque[bytes] = collections.deque(maxlen=MAX_QUEUE)
         self.packets = 0
         self.silent = 0
+        self.last_read = time.monotonic()
 
     def is_opus(self) -> bool:
         return True
@@ -47,6 +49,7 @@ class RadioListener(discord.AudioSource):
         self.queue.append(packet)
 
     def read(self) -> bytes:
+        self.last_read = time.monotonic()
         try:
             packet = self.queue.popleft()
             self.packets += 1
@@ -149,22 +152,34 @@ class RadioStream:
         except OSError as err:
             log.error(f'[ffmpeg] could not start {self.ffmpeg}: {err}')
             return
-        threading.Thread(target=self.log_errors, args=(self.proc,), daemon=True).start()
+        proc = self.proc
+        errors = threading.Thread(target=self.log_errors, args=(proc,), daemon=True)
+        errors.start()
         self.stall.reset()
         self.refresh.opened()
-        threading.Thread(target=self.watch, args=(self.proc,), name='stream-watch', daemon=True).start()
+        watcher = threading.Thread(target=self.watch, args=(proc,), name='stream-watch', daemon=True)
+        watcher.start()
         try:
-            for packet in OggStream(self.proc.stdout).iter_packets():
+            if self.stopping.is_set():
+                return
+            for packet in OggStream(proc.stdout).iter_packets():
                 if self.stopping.is_set():
                     break
-                self.stall.fed()
                 if packet.startswith(HEADERS):
                     continue
+                self.stall.fed()
                 self.broadcast(packet)
         except Exception as err:
             log.warning(f'[player] {err}')
         finally:
             self.close()
+            # Reap and retire the old reader/watcher before resetting the
+            # shared stall/refresh clocks for the next ffmpeg.
+            proc.wait()
+            watcher.join()
+            errors.join()
+            proc.stdout.close()
+            proc.stderr.close()
 
     def watch(self, proc: subprocess.Popen) -> bool:
         """Ends this ffmpeg if the stream goes quiet, or when its scheduled
@@ -173,12 +188,12 @@ class RadioStream:
             if self.stall.stalled():
                 log.warning(f'[player] no audio from the stream for {round(self.stall.quiet_for())} s; '
                             'every server is silent, so reopening it')
-                proc.kill()
+                self.kill(proc)
                 return True
             if self.refresh.due():
                 log.info(f'[player] reopening the stream, as it does every {self.refresh.hours:g} h')
                 self.refreshing = True
-                proc.kill()
+                self.kill(proc)
                 return True
         return False
 
@@ -191,8 +206,16 @@ class RadioStream:
 
     def close(self) -> None:
         proc, self.proc = self.proc, None
-        if proc and proc.poll() is None:
-            proc.kill()
+        if proc:
+            self.kill(proc)
+
+    @staticmethod
+    def kill(proc: subprocess.Popen) -> None:
+        if proc.poll() is None:
+            try:
+                proc.kill()
+            except ProcessLookupError:
+                pass
 
     def stop(self) -> None:
         self.stopping.set()

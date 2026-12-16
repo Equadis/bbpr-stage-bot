@@ -39,7 +39,9 @@ class StageBot(discord.Client):
         self.allowed = AllowedServers(config.allowed_guild_ids)
         self.fleet = StageFleet(self, self.stream, config.topic, self.store, voice_debug=config.voice_debug)
         self.tree = app_commands.CommandTree(self)
-        self.tree.add_command(RadioCommands(self.fleet, self.allowed, config.topic))
+        radio = RadioCommands(self.fleet, self.allowed, config.topic)
+        self.tree.add_command(radio)
+        self.tree.add_command(radio.play_command())
         self.watch = NowPlayingWatch(config.now_playing_url, self.on_song)
         self.status_page = StatusServer(
             config.status_host, config.status_port, config.status_token,
@@ -53,9 +55,9 @@ class StageBot(discord.Client):
             await self.status_page.start()
         try:
             await self.tree.sync()
-            log.info('[commands] /radio registered')
+            log.info('[commands] /radio and /play registered')
         except discord.HTTPException as err:
-            log.error(f'[commands] could not register /radio: {err}')
+            log.error(f'[commands] could not register commands: {err}')
 
     async def on_ready(self) -> None:
         log.info(f'[discord] logged in as {self.user}')

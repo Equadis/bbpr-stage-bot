@@ -34,7 +34,7 @@ class StatusReport:
         # holds may be older.
         channel = self.client.get_channel(presence.channel_id) or presence.channel
         voice = presence.voice
-        playing = bool(presence.ready and voice and voice.is_connected())
+        playing = bool(presence.ready and voice and presence.can_play() and voice.is_playing())
         guild = getattr(channel, 'guild', None)
         return {
             'server': guild.name if guild else '',

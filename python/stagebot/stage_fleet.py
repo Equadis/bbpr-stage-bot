@@ -25,6 +25,11 @@ class StageFleet:
         self.voice_debug = voice_debug
         self.make_presence = make_presence
         self.by_guild: Dict[str, StagePresence] = {}
+        self.locks: Dict[str, asyncio.Lock] = {}
+        self.closing = False
+
+    def lock(self, guild_id: str) -> asyncio.Lock:
+        return self.locks.setdefault(guild_id, asyncio.Lock())
 
     def open(self, guild_id: str, channel_id: str) -> StagePresence:
         guild_id = str(guild_id)
@@ -41,25 +46,39 @@ class StageFleet:
     def start_all(self) -> None:
         """Rejoin every saved channel, as on startup."""
         for guild_id, channel_id in self.store.all():
-            asyncio.create_task(self.open(guild_id, channel_id).start())
+            if guild_id not in self.by_guild and not self.closing:
+                asyncio.create_task(self.open(guild_id, channel_id).start())
 
     async def join(self, guild_id, channel_id) -> StagePresence:
         """Move to a channel on a server, replacing any channel there. Returns
         once the bot is in it; raises (and keeps nothing) if it can't get in."""
         guild_id = str(guild_id)
-        await self.leave(guild_id, keep_saved=True)
-        presence = self.open(guild_id, channel_id)
-        try:
-            await presence.join()
-        except Exception:
-            await presence.leave()
-            self.by_guild.pop(guild_id, None)
-            raise
-        self.store.set(guild_id, str(channel_id))
-        return presence
+        async with self.lock(guild_id):
+            if self.closing:
+                raise RuntimeError('Bot is shutting down')
+            presence = self.get(guild_id)
+            if presence and presence.channel_id == int(channel_id):
+                # A repeated /play must not disconnect or reset a healthy voice session.
+                await presence.join()
+                self.store.set(guild_id, str(channel_id))
+                return presence
+            await self._leave(guild_id, keep_saved=True)
+            presence = self.open(guild_id, channel_id)
+            try:
+                await presence.join()
+            except (Exception, asyncio.CancelledError):
+                await presence.leave()
+                self.by_guild.pop(guild_id, None)
+                raise
+            self.store.set(guild_id, str(channel_id))
+            return presence
 
     async def leave(self, guild_id, keep_saved: bool = False) -> bool:
         guild_id = str(guild_id)
+        async with self.lock(guild_id):
+            return await self._leave(guild_id, keep_saved)
+
+    async def _leave(self, guild_id: str, keep_saved: bool) -> bool:
         presence = self.by_guild.pop(guild_id, None)
         if presence:
             await presence.leave()
@@ -86,4 +105,5 @@ class StageFleet:
 
     async def leave_all(self) -> None:
         """Leave every channel but keep them saved, for the next start."""
-        await asyncio.gather(*(p.leave() for p in list(self.by_guild.values())))
+        self.closing = True
+        await asyncio.gather(*(self.leave(g, keep_saved=True) for g in list(self.by_guild)))

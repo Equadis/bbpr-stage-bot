@@ -53,7 +53,8 @@ class RadioCommands(app_commands.Group):
             return False
         sub = interaction.command.name if interaction.command else '?'
         where = interaction.guild.name if interaction.guild else interaction.guild_id
-        log.info(f'[commands] /radio {sub} by {interaction.user} in {where}')
+        command = 'play' if sub == 'play' else f'radio {sub}'
+        log.info(f'[commands] /{command} by {interaction.user} in {where}')
         return True
 
     async def on_error(self, interaction: discord.Interaction, error: app_commands.AppCommandError) -> None:
@@ -74,10 +75,13 @@ class RadioCommands(app_commands.Group):
     @app_commands.describe(channel='Where to play (default: the channel you are in)')
     async def join(self, interaction: discord.Interaction,
                    channel: Optional[Union[discord.StageChannel, discord.VoiceChannel]] = None) -> None:
+        await self.join_station(interaction, channel)
+
+    async def join_station(self, interaction: discord.Interaction, channel=None) -> None:
         member = interaction.user if isinstance(interaction.user, discord.Member) else None
         channel = channel or (member.voice.channel if member and member.voice else None)
         if channel is None:
-            await interaction.response.send_message('Join a Stage first, or pick one: `/radio join channel:`', ephemeral=True)
+            await interaction.response.send_message('Join a Stage or voice channel first, or pick one: `/play channel:`', ephemeral=True)
             return
         perms = channel.permissions_for(interaction.guild.me)
         lacking = self.missing(perms, NEEDED)
@@ -85,12 +89,13 @@ class RadioCommands(app_commands.Group):
             await interaction.response.send_message(f"The bot needs {', '.join(lacking)} in {channel.mention}.", ephemeral=True)
             return
         await interaction.response.defer(ephemeral=True, thinking=True)
-        await self.fleet.join(interaction.guild_id, channel.id)
+        presence = await self.fleet.join(interaction.guild_id, channel.id)
         not_moderator = isinstance(channel, discord.StageChannel) and self.missing(perms, MODERATOR)
         await interaction.edit_original_response(content=(
             f"Playing in {channel.mention}. The bot isn't a Stage moderator here, so a moderator has to invite "
             "it to speak. Make it a Stage moderator in the channel's permissions to skip that."
-            if not_moderator else f'Playing {self.station} in {channel.mention}.'
+            if not_moderator else (f'Playing {self.station} in {channel.mention}.'
+                                    if presence.can_play() else f'Connecting to {channel.mention}; audio will start when ready.')
         ))
 
     @app_commands.command(name='leave', description='Stop playing on this server')
@@ -103,9 +108,26 @@ class RadioCommands(app_commands.Group):
     async def status(self, interaction: discord.Interaction) -> None:
         presence = self.fleet.get(interaction.guild_id)
         if not presence:
-            text = 'Not playing on this server. Use `/radio join`.'
-        elif presence.voice and presence.voice.is_connected():
+            text = 'Not playing on this server. Use `/play`.'
+        elif presence.can_play() and presence.voice.is_playing():
             text = f'Playing in <#{presence.channel_id}>.'
         else:
             text = f'Trying to get into <#{presence.channel_id}>.'
         await interaction.response.send_message(text, ephemeral=True)
+
+    def play_command(self) -> app_commands.Command:
+        """Top-level /play, with the same access checks as /radio join."""
+        @app_commands.command(name='play', description='Play the configured radio station')
+        @app_commands.guild_only()
+        @app_commands.default_permissions(manage_channels=True)
+        @app_commands.describe(channel='Where to play (default: your voice channel)')
+        async def play(interaction: discord.Interaction,
+                       channel: Optional[Union[discord.StageChannel, discord.VoiceChannel]] = None):
+            if await self.interaction_check(interaction):
+                await self.join_station(interaction, channel)
+
+        @play.error
+        async def play_error(interaction: discord.Interaction, error: app_commands.AppCommandError):
+            await self.on_error(interaction, error)
+
+        return play

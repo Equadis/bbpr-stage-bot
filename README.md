@@ -4,7 +4,7 @@ A Discord bot that plays the radio station on a Stage (or a plain voice
 channel), so people can listen without leaving Discord. It:
 
 - plays on as many servers as you allow, one channel each, all from one stream
-- joins with `/radio join`, which only people with **Manage Channels** can use
+- joins with `/play` or `/radio join`, which only people with **Manage Channels** can use
 - opens the Stage if nobody has, and steps up to speaker
 - reopens the stream if it drops, and rejoins after a network drop or a Discord restart
 - shows the song on air as its "Listening to" status
@@ -29,17 +29,20 @@ In a server, anyone with **Manage Channels** can use:
 
 | Command | What it does |
 |---|---|
-| `/radio join` | Plays in the Stage you're in, or the one you pick with `channel:` |
+| `/play` | Plays the configured station in your Stage or voice channel; no URL needed. Optional `channel:` |
+| `/radio join` | Same as `/play` |
 | `/radio leave` | Stops playing on this server |
 | `/radio status` | Says where it's playing |
 
-**Who can use it.** Discord hides `/radio` from members without Manage Channels and refuses it
-if they try. To let a particular role use it instead, go to **Server Settings → Integrations → the bot → /radio**.
+**Who can use it.** Discord hides `/radio` and `/play` from members without Manage Channels and refuses it
+if they try. To let a particular role use it instead, go to **Server Settings → Integrations → the bot → /radio or /play**.
 The bot doesn't check again itself, because that would undo the choice you make there.
 Replies are seen only by whoever used the command. It doesn't work in DMs.
 
-**Which servers.** With `ALLOWED_GUILD_IDS` set, `/radio` is refused on any other server,
+**Which servers.** With `ALLOWED_GUILD_IDS` set, both commands are refused on any other server,
 even if someone manages to add the bot there.
+
+Repeated commands to play in the same channel leave the existing voice session alone. Set `STREAM_URL` in .env to change the station for the whole bot.
 
 Channels it joins are saved in `data/channels.json` and rejoined after a restart.
 
@@ -91,12 +94,14 @@ docker compose cp stage-bot:/data/logs/stagebot.log .                   (a copy 
 | `[player] stream ended; reopening` / `[ffmpeg] …` | The stream dropped, or ffmpeg failed |
 | `[stage] could not become a speaker in …` | That Stage only: the bot is in the audience. Make it a Stage moderator |
 | `[stage] lost …` / `not connected …; rejoining` | That server's voice connection dropped |
-| `[voice] … reconnected (…)` | Discord reconnected that server's voice connection. On a Stage the bot then steps down and up again by itself (`stepping down and up again`), because a reconnect can leave a speaker unheard. If that Stage is still quiet afterwards, use `/radio join` |
+| `[voice] … reconnected (…)` | Discord reconnected the voice session. The bot restarts audio, with a rate-limited speaker resync only for unexpected Stage migrations. |
+| `[player] … player stalled; restarting audio only` | The local player stopped reading; the bot starts a fresh audio source without leaving the channel |
+| `[voice] … DAVE stayed unready` | Voice encryption was not ready for at least 60 seconds; rebuilds the connection with a cooldown |
 | `[voice] … the move after stepping up (…)` | Not a fault: Discord moves a new speaker to another voice server |
 | `[player] reopening the stream, as it does every 2 h` | Not a fault: the scheduled reopen from `STREAM_REFRESH_HOURS` |
 
 With `VOICE_DEBUG=yes` the bot also logs, every 15 s per channel, how many audio packets it sent and how many
-were silence: `packets` climbing means audio is going out; `silent` climbing means it has nothing to send.
+were silence: `packets` climbing means the player is consuming audio (not proof listeners can hear it); `silent` climbing means it has nothing to send.
 
 ## Settings (.env)
 
@@ -158,3 +163,7 @@ AzuraCast server, use one of these:
 cd python
 python -m unittest
 ```
+
+## Regression tests
+
+Run `cd python && python -m unittest discover -v` after installing requirements. Live Discord Stage and voice checks are still required before switching the production bot.

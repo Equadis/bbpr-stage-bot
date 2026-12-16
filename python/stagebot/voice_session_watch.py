@@ -53,6 +53,8 @@ class VoiceSessionWatch:
         """A fresh connection: the next session seen is the starting point."""
         self.session = None
         self.endpoint = None
+        self.move_until = float('-inf')
+        self.resynced_at = float('-inf')
 
     def expect_move(self) -> None:
         """The bot just stepped up; the move to a speaker server is coming."""

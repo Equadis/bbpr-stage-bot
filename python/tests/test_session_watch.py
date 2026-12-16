@@ -94,7 +94,8 @@ class PresenceResyncTest(unittest.TestCase):
         channel.guild = SimpleNamespace(me=member, name='G')
         channel.name = 'Stage'
         p.channel = channel
-        p.voice = SimpleNamespace(_connection=SimpleNamespace(ws=object(), endpoint='x'))
+        p.voice = SimpleNamespace(_connection=SimpleNamespace(ws=object(), endpoint='x'),
+                                  is_playing=lambda: False, is_paused=lambda: False)
         p.ready = True
         return p, member
 
