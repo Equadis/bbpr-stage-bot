@@ -55,6 +55,7 @@ class StagePresence:
         self.idle_s = idle_s          # leave after this long with no listeners; 0 stays connected
         self.standby = False          # out of the channel, waiting for a listener
         self.empty_since: Optional[float] = None
+        self.counted: Optional[frozenset] = None  # listeners last logged
         self.wake = asyncio.Event()
         self.channel: Optional[discord.abc.GuildChannel] = None
         self.voice: Optional[discord.VoiceClient] = None
@@ -262,7 +263,12 @@ class StagePresence:
         if cached is None:
             cached = self.channel = await self.fetch_channel()
         user = getattr(self.client, 'user', None)
-        return StageAudience.count(cached, user.id if user else None) == 0
+        listeners = StageAudience.listeners(cached, user.id if user else None)
+        if frozenset(listeners) != self.counted:       # say who, once per change
+            self.counted = frozenset(listeners)
+            names = ', '.join(f'{name} ({user_id})' for user_id, name in listeners.items())
+            log.info('[stage] %s: %d listening%s', self.label, len(listeners), f': {names}' if names else '')
+        return not listeners
 
     async def idle(self) -> bool:
         """Leave an empty channel and come back for a listener. True when there

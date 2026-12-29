@@ -50,6 +50,15 @@ class StandbyTest(unittest.IsolatedAsyncioTestCase):
         await p.start()
         self.assertEqual((p.connects, p.standby, p.stream.holders), (0, True, set()))
 
+    async def test_it_says_who_it_counts_once_per_change(self):
+        p, _ = self.presence(listeners=(7,), bots=(9,))
+        with self.assertLogs('stagebot', level='INFO') as logs:
+            await p.nobody_there()
+            await p.nobody_there()
+        said = [line for line in logs.output if 'listening' in line]
+        self.assertEqual(len(said), 1)
+        self.assertIn('1 listening: unknown member (7)', said[0])
+
     async def test_startup_with_a_listener_connects(self):
         p, _ = self.presence(listeners=(7,))
         await p.start()
