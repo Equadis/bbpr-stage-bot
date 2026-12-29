@@ -38,7 +38,8 @@ class StageBot(discord.Client):
                                   volume=config.volume, refresh=config.stream_refresh)
         self.store = ChannelStore(config.channels_file).load()
         self.allowed = AllowedServers(config.allowed_guild_ids)
-        self.fleet = StageFleet(self, self.stream, config.topic, self.store, voice_debug=config.voice_debug)
+        self.fleet = StageFleet(self, self.stream, config.topic, self.store, voice_debug=config.voice_debug,
+                                idle_s=config.idle_disconnect_s)
         self.tree = app_commands.CommandTree(self)
         radio = RadioCommands(self.fleet, self.allowed, config.topic)
         self.tree.add_command(radio)
@@ -67,7 +68,6 @@ class StageBot(discord.Client):
         self.started = True
         if self.allowed.open:
             log.warning('[discord] ALLOWED_GUILD_IDS is empty: /radio works on any server the bot is invited to')
-        self.stream.start()
         await self.adopt_configured()
         self.fleet.start_all()
         self.watch.start()
@@ -97,6 +97,8 @@ class StageBot(discord.Client):
                                     after: discord.VoiceState) -> None:
         if self.user and member.id == self.user.id:
             await self.fleet.on_own_voice_state(member.guild.id, after)
+        elif not member.bot:
+            self.fleet.on_voice_change(member.guild.id, *(s.channel.id for s in (before, after) if s.channel))
 
     async def on_message(self, message: discord.Message) -> None:
         """Remove only the bot's own Stage promotion system message."""

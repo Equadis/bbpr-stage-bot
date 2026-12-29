@@ -17,12 +17,14 @@ from .stage_presence import StagePresence
 
 class StageFleet:
     def __init__(self, client: discord.Client, stream: RadioStream, topic: str, store: ChannelStore,
-                 voice_debug: bool = False, make_presence: Callable[..., StagePresence] = StagePresence):
+                 voice_debug: bool = False, make_presence: Callable[..., StagePresence] = StagePresence,
+                 idle_s: float = 0):
         self.client = client
         self.stream = stream
         self.topic = topic
         self.store = store
         self.voice_debug = voice_debug
+        self.idle_s = idle_s
         self.make_presence = make_presence
         self.by_guild: Dict[str, StagePresence] = {}
         self.locks: Dict[str, asyncio.Lock] = {}
@@ -39,7 +41,8 @@ class StageFleet:
             self.forget(guild_id, p)
 
         presence = self.make_presence(self.client, int(channel_id), self.stream, self.topic,
-                                      on_gone=gone, voice_debug=self.voice_debug)
+                                      on_gone=gone, voice_debug=self.voice_debug,
+                                      **({'idle_s': self.idle_s} if self.idle_s else {}))
         self.by_guild[guild_id] = presence
         return presence
 
@@ -102,6 +105,11 @@ class StageFleet:
         presence = self.get(guild_id)
         if presence:
             await presence.on_own_voice_state(after)
+
+    def on_voice_change(self, guild_id, *channel_ids) -> None:
+        presence = self.get(guild_id)
+        if presence and presence.channel_id in channel_ids:
+            presence.poke()
 
     async def leave_all(self) -> None:
         """Leave every channel but keep them saved, for the next start."""

@@ -102,10 +102,23 @@ class RadioStream:
         self.check_s = 1.0                 # how often the watcher looks
         self.backoff = backoff or Backoff()
         self.listeners: Set[RadioListener] = set()
+        self.holders: Set[object] = set()  # channels that need the station open
         self.lock = threading.Lock()
         self.proc: Optional[subprocess.Popen] = None
         self.thread: Optional[threading.Thread] = None
         self.stopping = threading.Event()
+
+    def hold(self, owner: object) -> None:
+        self.holders.add(owner)
+        self.start()
+
+    def release(self, owner: object) -> None:
+        """The last channel to let go closes the station and ends ffmpeg."""
+        if owner not in self.holders:
+            return
+        self.holders.discard(owner)
+        if not self.holders:
+            self.stop()
 
     def listen(self) -> RadioListener:
         listener = RadioListener(self)
@@ -224,3 +237,6 @@ class RadioStream:
     def stop(self) -> None:
         self.stopping.set()
         self.close()
+        # Wait for the reader, so that a later start() gets a clean one.
+        if self.thread and self.thread is not threading.current_thread():
+            self.thread.join(timeout=5)
