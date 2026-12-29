@@ -8,17 +8,22 @@ member known to be a bot is left out."""
 
 from __future__ import annotations
 
-from typing import Optional
+from typing import Dict, Optional
 
 
 class StageAudience:
     @staticmethod
     def count(channel, bot_id: Optional[int]) -> int:
+        return len(StageAudience.listeners(channel, bot_id))
+
+    @staticmethod
+    def listeners(channel, bot_id: Optional[int]) -> Dict[int, str]:
+        """Who is counted, as user id to name ('unknown member' if not cached)."""
         if channel is None:
-            return 0
+            return {}
         states = getattr(channel, 'voice_states', None) or {}
         guild = getattr(channel, 'guild', None)
-        listeners = 0
+        listeners: Dict[int, str] = {}
         for user_id, state in states.items():
             if user_id == bot_id:
                 continue
@@ -27,5 +32,5 @@ class StageAudience:
             member = guild.get_member(user_id) if guild else None
             if member is not None and member.bot:
                 continue
-            listeners += 1
+            listeners[user_id] = getattr(member, 'display_name', None) or 'unknown member'
         return listeners
