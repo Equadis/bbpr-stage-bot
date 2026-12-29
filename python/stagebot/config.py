@@ -32,7 +32,8 @@ class Config:
                  bitrate: int = 128, data_dir: Path = DATA_DEFAULT, voice_debug: bool = False,
                  status_port: int = 0, status_host: str = STATUS_HOST_DEFAULT, status_token: str = '',
                  status_tls_cert: str = '', status_tls_key: str = '', station: str = '',
-                 volume: Optional[Volume] = None, stream_refresh: Optional[StreamRefresh] = None):
+                 volume: Optional[Volume] = None, stream_refresh: Optional[StreamRefresh] = None,
+                 idle_disconnect_s: int = 90):
         self.token = token
         self.stage_channel_ids = stage_channel_ids or []   # joined at start, besides saved ones
         self.allowed_guild_ids = allowed_guild_ids or []   # empty: any server the bot is in
@@ -42,6 +43,7 @@ class Config:
         self.bitrate = bitrate                             # kbps sent to Discord
         self.volume = volume or Volume()                   # % of the station's level
         self.stream_refresh = stream_refresh or StreamRefresh()   # off unless STREAM_REFRESH_HOURS
+        self.idle_disconnect_s = idle_disconnect_s         # 0: stay connected to empty channels
         self.data_dir = Path(data_dir)
         self.voice_debug = voice_debug
         self.status_port = status_port                     # 0: no status page (see status_server.py)
@@ -64,6 +66,10 @@ class Config:
         except ValueError:
             bitrate = 128
         try:
+            idle = max(0, int(pick('IDLE_DISCONNECT_S', '') or 90))
+        except ValueError:
+            idle = 90
+        try:
             status_port = int(pick('STATUS_PORT', '0') or 0)
         except ValueError:
             status_port = 0
@@ -75,6 +81,7 @@ class Config:
             now_playing_url=pick('NOW_PLAYING_URL', NOW_PLAYING_DEFAULT),
             topic=pick('STAGE_TOPIC', TOPIC_DEFAULT),
             bitrate=bitrate,
+            idle_disconnect_s=idle,
             data_dir=Path(pick('DATA_DIR', '') or DATA_DEFAULT),
             voice_debug=pick('VOICE_DEBUG', '').lower() in ('1', 'true', 'yes'),
             status_port=status_port,

@@ -109,6 +109,8 @@ class RadioCommands(app_commands.Group):
         presence = self.fleet.get(interaction.guild_id)
         if not presence:
             text = 'Not playing on this server. Use `/play`.'
+        elif presence.standby:
+            text = f'Standing by for <#{presence.channel_id}>; it joins when someone does.'
         elif presence.can_play() and presence.voice.is_playing():
             text = f'Playing in <#{presence.channel_id}>.'
         else:

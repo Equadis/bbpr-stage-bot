@@ -23,6 +23,7 @@ import discord
 
 from .connection_health import ConnectionHealth
 from .radio_stream import RadioListener, RadioStream
+from .stage_audience import StageAudience
 from .voice_session_watch import VoiceSessionWatch
 
 log = logging.getLogger('stagebot')
@@ -43,13 +44,18 @@ class ChannelGone(Exception):
 
 class StagePresence:
     def __init__(self, client: discord.Client, channel_id: int, stream: RadioStream, topic: str,
-                 on_gone: Callable[['StagePresence'], None] = lambda p: None, voice_debug: bool = False):
+                 on_gone: Callable[['StagePresence'], None] = lambda p: None, voice_debug: bool = False,
+                 idle_s: float = 0):
         self.client = client
         self.channel_id = int(channel_id)
         self.stream = stream
         self.topic = topic
         self.on_gone = on_gone
         self.voice_debug = voice_debug
+        self.idle_s = idle_s          # leave after this long with no listeners; 0 stays connected
+        self.standby = False          # out of the channel, waiting for a listener
+        self.empty_since: Optional[float] = None
+        self.wake = asyncio.Event()
         self.channel: Optional[discord.abc.GuildChannel] = None
         self.voice: Optional[discord.VoiceClient] = None
         self.listener: Optional[RadioListener] = None
@@ -91,6 +97,7 @@ class StagePresence:
         async with self.joining:
             if self.leaving:
                 raise RuntimeError('This channel is no longer requested')
+            self.standby, self.empty_since = False, None    # asked for: connect, then idle out if empty
             if not self.ready or not self.voice:
                 await self.connect_and_play()
             else:
@@ -110,6 +117,8 @@ class StagePresence:
             return
         self.ready = False
         self.channel = await self.fetch_channel()
+        if self.stream:
+            self.stream.hold(self)
         existing = self.channel.guild.voice_client
         if existing:
             await existing.disconnect(force=True)
@@ -234,7 +243,11 @@ class StagePresence:
                 return
             try:
                 if not self.ready or not self.voice:
-                    await self.connect_and_play()
+                    if self.idle_s and await self.nobody_there():
+                        self.standby = True
+                        log.info(f'[stage] nobody in {self.label}; standing by')
+                    else:
+                        await self.connect_and_play()
             except asyncio.CancelledError:
                 raise
             except Exception as err:
@@ -242,11 +255,56 @@ class StagePresence:
                     await self.failed(err)
         self.ensure_watchdog()
 
+    async def nobody_there(self) -> bool:
+        # The client's cached channel has the latest voice states. A channel
+        # missing from the cache is fetched, which notices a deleted one.
+        cached = self.client.get_channel(self.channel_id) if self.client else None
+        if cached is None:
+            cached = self.channel = await self.fetch_channel()
+        user = getattr(self.client, 'user', None)
+        return StageAudience.count(cached, user.id if user else None) == 0
+
+    async def idle(self) -> bool:
+        """Leave an empty channel and come back for a listener. True when there
+        is nothing else for the watchdog to do this tick."""
+        if not self.idle_s:
+            return False
+        if not await self.nobody_there():
+            self.empty_since = None
+            if not self.standby:
+                return False
+            self.standby = False
+            log.info(f'[stage] listener in {self.label}; joining')
+            await self.connect_and_play()
+            return True
+        if self.standby:
+            return True
+        now = time.monotonic()
+        if self.empty_since is None:
+            self.empty_since = now
+        if now - self.empty_since < self.idle_s:
+            return False
+        log.info(f'[stage] no listeners in {self.label} for {self.idle_s:g} s; standing by')
+        self.standby = True
+        await self.disconnect()
+        self.release_stream()
+        return True
+
+    def release_stream(self) -> None:
+        if self.stream:
+            self.stream.release(self)
+
+    def poke(self) -> None:
+        """Someone's voice state changed here: look now if we are standing by."""
+        if self.standby:
+            self.wake.set()
+
     async def failed(self, err: Exception) -> None:
         if isinstance(err, ChannelGone):
             log.warning(f'[stage] giving up on {self.label}: {err}')
             self.leaving = True
             await self.disconnect()
+            self.release_stream()
             self.on_gone(self)
             return
         log.warning(f'[stage] {self.label}: {err!r}')
@@ -258,7 +316,11 @@ class StagePresence:
     async def keep_alive(self) -> None:
         """Serialize recovery, and wait for discord.py's own reconnect."""
         while not self.leaving:
-            await asyncio.sleep(CHECK_S)
+            try:
+                await asyncio.wait_for(self.wake.wait(), CHECK_S)
+            except asyncio.TimeoutError:
+                pass
+            self.wake.clear()
             if self.leaving:
                 break
             if self.joining.locked():
@@ -267,6 +329,8 @@ class StagePresence:
                 if self.leaving:
                     break
                 try:
+                    if await self.idle():
+                        continue
                     connected = bool(self.voice and self.voice.is_connected())
                     guild_voice = self.channel.guild.voice_client if self.channel else None
                     given_up = self.voice is None or guild_voice is None
@@ -439,3 +503,4 @@ class StagePresence:
                 pass
         async with self.joining:
             await self.disconnect()
+            self.release_stream()
